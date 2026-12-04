@@ -61,7 +61,8 @@ if IS_WINDOWS:
     import ctypes
     from ctypes import wintypes
 
-    SCRCPY_EXE = Path(r"C:\Users\Coraj\Downloads\scrcpy-win64-v4.0\scrcpy-win64-v4.0\scrcpy.exe")
+    import shutil
+    SCRCPY_EXE = Path(os.environ.get("SCRCPY_EXE") or shutil.which("scrcpy") or "scrcpy.exe")
     SCRCPY_TITLE = "HeadTrackPhoneCam"
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
@@ -146,17 +147,22 @@ if IS_WINDOWS:
             if not hwnd_dc:
                 return False, None
             mfc_dc = gdi32.CreateCompatibleDC(hwnd_dc)
-            bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
-            gdi32.SelectObject(mfc_dc, bmp)
-            ok = user32.PrintWindow(self.hwnd, mfc_dc, 2)
+            bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h) if mfc_dc else 0
             frame = None
-            if ok:
-                bi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
-                buf = np.zeros((h, w, 4), dtype=np.uint8)
-                gdi32.GetDIBits(mfc_dc, bmp, 0, h, buf.ctypes.data_as(ctypes.c_void_p), ctypes.byref(bi), 0)
-                frame = np.ascontiguousarray(buf[:, :, :3])
-            gdi32.DeleteObject(bmp)
-            gdi32.DeleteDC(mfc_dc)
+            if mfc_dc and bmp:
+                old_bmp = gdi32.SelectObject(mfc_dc, bmp)
+                ok = user32.PrintWindow(self.hwnd, mfc_dc, 2)
+                if ok:
+                    bi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+                    buf = np.zeros((h, w, 4), dtype=np.uint8)
+                    gdi32.GetDIBits(mfc_dc, bmp, 0, h, buf.ctypes.data_as(ctypes.c_void_p), ctypes.byref(bi), 0)
+                    frame = np.ascontiguousarray(buf[:, :, :3])
+                if old_bmp:
+                    gdi32.SelectObject(mfc_dc, old_bmp)
+            if bmp:
+                gdi32.DeleteObject(bmp)
+            if mfc_dc:
+                gdi32.DeleteDC(mfc_dc)
             user32.ReleaseDC(self.hwnd, hwnd_dc)
             if frame is None or frame.max() == 0:
                 return False, None
@@ -175,7 +181,15 @@ if IS_WINDOWS:
 def ensure_model() -> None:
     if not MODEL_PATH.exists():
         print(f"Downloading {MODEL_PATH.name}...")
-        urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+        tmp_path = MODEL_PATH.with_suffix(".tmp")
+        try:
+            with urllib.request.urlopen(MODEL_URL, timeout=60) as resp:
+                tmp_path.write_bytes(resp.read())
+            tmp_path.replace(MODEL_PATH)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
 
 
 class LowPassFilter:
@@ -210,7 +224,8 @@ class OneEuroFilter:
 
     @staticmethod
     def _alpha(cutoff: float, dt: float) -> float:
-        tau = 1.0 / (2.0 * math.pi * cutoff)
+        safe_cutoff = max(float(cutoff), 1e-3)
+        tau = 1.0 / (2.0 * math.pi * safe_cutoff)
         return 1.0 / (1.0 + tau / dt)
 
     def apply(self, x: float, timestamp: float) -> float:
@@ -533,24 +548,32 @@ class GenesisHeadTrackerApp(ctk.CTk):
             self.cfg.setdefault("window_lean", dict(DEFAULT_CONFIG["window_lean"]))["enabled"] = enabled
 
     def _start_threads(self) -> None:
-        threading.Thread(target=self._camera_loop, daemon=True).start()
-        threading.Thread(target=self._udp_loop, daemon=True).start()
+        self._cam_thread = threading.Thread(target=self._camera_loop, daemon=True)
+        self._udp_thread = threading.Thread(target=self._udp_loop, daemon=True)
+        self._cam_thread.start()
+        self._udp_thread.start()
 
     def _udp_loop(self) -> None:
         interval = 1.0 / max(60, int(self.cfg.get("udp_hz", 200)))
         while True:
-            t0 = time.perf_counter()
-            with self.lock:
-                if not self.running:
-                    break
-                lerp = self.output_lerp
-                for i in range(6):
-                    self.smooth_out[i] += (self.target_out[i] - self.smooth_out[i]) * lerp
-                pkt = struct.pack("<6d", *self.smooth_out)
-            self.sock.sendto(pkt, self.udp_addr)
-            dt = time.perf_counter() - t0
-            if dt < interval:
-                time.sleep(interval - dt)
+            try:
+                t0 = time.perf_counter()
+                with self.lock:
+                    if not self.running:
+                        break
+                    lerp = self.output_lerp
+                    for i in range(6):
+                        self.smooth_out[i] += (self.target_out[i] - self.smooth_out[i]) * lerp
+                    pkt = struct.pack("<6d", *self.smooth_out)
+                self.sock.sendto(pkt, self.udp_addr)
+                dt = time.perf_counter() - t0
+                if dt < interval:
+                    time.sleep(interval - dt)
+            except OSError:
+                with self.lock:
+                    if not self.running:
+                        break
+                time.sleep(0.05)
 
     def _open_source(self, spec: str | int):
         if IS_WINDOWS and isinstance(spec, str) and spec.startswith("scrcpy:"):
@@ -567,78 +590,88 @@ class GenesisHeadTrackerApp(ctk.CTk):
         active_label = ""
         last_ts_ms = -1
         while True:
-            with self.lock:
-                if not self.running:
-                    break
-                want_label = self.current_source_label
-                rot = self.rotate_deg
-                paused = self.paused
-
-            if self.cap is None or active_label != want_label:
-                if self.cap is not None:
-                    self.cap.release()
+            try:
                 with self.lock:
-                    self.status_text = f"CONNECTING {want_label}..."
-                    self.status_color = "#f59e0b"
-                self.cap = self._open_source(self.sources[want_label])
-                active_label = want_label
+                    if not self.running:
+                        break
+                    want_label = self.current_source_label
+                    rot = self.rotate_deg
+                    paused = self.paused
 
-            ok, frame = self.cap.read()
-            if not ok or frame is None:
-                time.sleep(0.02)
-                continue
-
-            if rot == 90:
-                frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-            elif rot == 180:
-                frame = cv2.rotate(frame, cv2.ROTATE_180)
-            elif rot == 270:
-                frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-
-            is_blank = (frame[:, :, 0].max() == 0 and frame[:, :, 2].max() == 0)
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            now = time.perf_counter()
-
-            if is_blank:
-                status, color = "BLANK VIDEO (Check Camera)", "#f59e0b"
-            elif paused:
-                status, color = "PAUSED", "#38bdf8"
-            else:
-                ts_ms = max(last_ts_ms + 1, int((now - t0) * 1000.0))
-                last_ts_ms = ts_ms
-                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                res = self.landmarker.detect_for_video(mp_img, ts_ms)
-                if res.facial_transformation_matrixes:
-                    raw = matrix_to_pose(np.asarray(res.facial_transformation_matrixes[0]))
+                if self.cap is None or active_label != want_label:
+                    if self.cap is not None:
+                        self.cap.release()
                     with self.lock:
-                        if self.recenter_requested:
-                            self.zero = list(raw)
-                            for f in self.filters.values():
-                                f.reset()
-                            self.recenter_requested = False
-                        zero = self.zero
-                        axes_cfg = self.cfg.get("axes", {})
-                        lean_cfg = self.cfg.get("window_lean", DEFAULT_CONFIG["window_lean"])
-                    centered = [raw[i] - zero[i] for i in range(6)]
-                    filtered = [self.filters[self.axis_names[i]].apply(centered[i], now) for i in range(6)]
-                    out = [shape_axis(filtered[i], axes_cfg.get(self.axis_names[i], {})) for i in range(6)]
-                    out = apply_window_lean(out, lean_cfg, axes_cfg.get("x", {}))
-                    with self.lock:
-                        self.target_out = out
-                    status, color = "TRACKING", "#22c55e"
+                        self.status_text = f"CONNECTING {want_label}..."
+                        self.status_color = "#f59e0b"
+                    self.cap = self._open_source(self.sources[want_label])
+                    active_label = want_label
+
+                ok, frame = self.cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.02)
+                    continue
+
+                if rot == 90:
+                    frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+                elif rot == 180:
+                    frame = cv2.rotate(frame, cv2.ROTATE_180)
+                elif rot == 270:
+                    frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+                if frame.ndim == 2:
+                    frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+                is_blank = (frame.max() == 0)
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                now = time.perf_counter()
+
+                if is_blank:
+                    status, color = "BLANK VIDEO (Check Camera)", "#f59e0b"
+                elif paused:
+                    status, color = "PAUSED", "#38bdf8"
                 else:
-                    status, color = "NO FACE (Click Rotate 90°)", "#ef4444"
+                    ts_ms = max(last_ts_ms + 1, int((now - t0) * 1000.0))
+                    last_ts_ms = ts_ms
+                    mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                    res = self.landmarker.detect_for_video(mp_img, ts_ms)
+                    if res.facial_transformation_matrixes:
+                        raw = matrix_to_pose(np.asarray(res.facial_transformation_matrixes[0]))
+                        with self.lock:
+                            if self.recenter_requested:
+                                self.zero = list(raw)
+                                for f in self.filters.values():
+                                    f.reset()
+                                self.recenter_requested = False
+                            zero = list(self.zero)
+                            axes_cfg = dict(self.cfg.get("axes", {}))
+                            lean_cfg = dict(self.cfg.get("window_lean", DEFAULT_CONFIG["window_lean"]))
+                        centered = [raw[i] - zero[i] for i in range(6)]
+                        filtered = [self.filters[self.axis_names[i]].apply(centered[i], now) for i in range(6)]
+                        out = [shape_axis(filtered[i], axes_cfg.get(self.axis_names[i], {})) for i in range(6)]
+                        out = apply_window_lean(out, lean_cfg, axes_cfg.get("x", {}))
+                        with self.lock:
+                            self.target_out = out
+                        status, color = "TRACKING", "#22c55e"
+                    else:
+                        status, color = "NO FACE (Click Rotate 90°)", "#ef4444"
 
-            fps_c += 1
-            if now - fps_t >= 0.5:
-                self.fps_val = fps_c / (now - fps_t)
-                fps_c = 0
-                fps_t = now
+                fps_c += 1
+                if now - fps_t >= 0.5:
+                    self.fps_val = fps_c / (now - fps_t)
+                    fps_c = 0
+                    fps_t = now
 
-            with self.lock:
-                self.latest_rgb = rgb
-                self.status_text = f"{status}  |  {self.fps_val:.0f} FPS"
-                self.status_color = color
+                with self.lock:
+                    self.latest_rgb = rgb
+                    self.status_text = f"{status}  |  {self.fps_val:.0f} FPS"
+                    self.status_color = color
+            except Exception as e:
+                with self.lock:
+                    if not self.running:
+                        break
+                    self.status_text = f"CAMERA ERROR: {str(e)[:40]}"
+                    self.status_color = "#ef4444"
+                time.sleep(0.1)
 
     def _update_ui(self) -> None:
         try:
@@ -654,7 +687,7 @@ class GenesisHeadTrackerApp(ctk.CTk):
                     self.cfg["filter"] = flt
                     self.output_lerp = max(0.03, min(1.0, float(flt.get("output_lerp", self.output_lerp))))
                     for f in self.filters.values():
-                        f.min_cutoff = float(flt.get("min_cutoff", f.min_cutoff))
+                        f.min_cutoff = max(1e-3, float(flt.get("min_cutoff", f.min_cutoff)))
                         f.beta = float(flt.get("beta", f.beta))
         except Exception:
             pass
@@ -686,10 +719,21 @@ class GenesisHeadTrackerApp(ctk.CTk):
     def _on_close(self) -> None:
         with self.lock:
             self.running = False
-            CONFIG_PATH.write_text(json.dumps(self.cfg, indent=2) + "\n", encoding="utf-8")
+            try:
+                CONFIG_PATH.write_text(json.dumps(self.cfg, indent=2) + "\n", encoding="utf-8")
+            except Exception:
+                pass
+        # Wait for worker threads to exit before releasing native camera/MediaPipe/socket handles
+        for t in (getattr(self, "_cam_thread", None), getattr(self, "_udp_thread", None)):
+            if t is not None and t.is_alive():
+                t.join(timeout=1.5)
         if self.cap is not None:
             self.cap.release()
-        self.listener.stop()
+        if hasattr(self, "listener") and self.listener is not None:
+            try:
+                self.listener.stop()
+            except Exception:
+                pass
         self.landmarker.close()
         self.sock.close()
         self.destroy()
@@ -698,7 +742,10 @@ class GenesisHeadTrackerApp(ctk.CTk):
 def main() -> None:
     if not CONFIG_PATH.exists():
         CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
-    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        cfg = dict(DEFAULT_CONFIG)
     app = GenesisHeadTrackerApp(cfg)
     app.mainloop()
 
