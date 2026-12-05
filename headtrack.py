@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import socket
@@ -32,6 +33,7 @@ MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
     "face_landmarker/float16/1/face_landmarker.task"
 )
+MODEL_SHA256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
 CONFIG_PATH = APP_DIR / "config.json"
 ICON_ICO = RESOURCE_DIR / "assets" / "icon.ico"
 ICON_PNG = RESOURCE_DIR / "assets" / "icon.png"
@@ -184,7 +186,14 @@ def ensure_model() -> None:
         tmp_path = MODEL_PATH.with_suffix(".tmp")
         try:
             with urllib.request.urlopen(MODEL_URL, timeout=60) as resp:
-                tmp_path.write_bytes(resp.read())
+                data = resp.read()
+            actual_sha256 = hashlib.sha256(data).hexdigest()
+            if actual_sha256 != MODEL_SHA256:
+                raise RuntimeError(
+                    f"Model checksum mismatch for {MODEL_PATH.name}: "
+                    f"expected {MODEL_SHA256}, got {actual_sha256}"
+                )
+            tmp_path.write_bytes(data)
             tmp_path.replace(MODEL_PATH)
         except Exception:
             if tmp_path.exists():
