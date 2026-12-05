@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import select
 import socket
 import struct
 import subprocess
@@ -47,6 +49,7 @@ DEFAULT_CONFIG = {
     "udp_hz": 200,
     "recenter_key": "f7",
     "pause_key": "scroll_lock",
+    "hotkey_backend": "auto",
     "window_lean": {"enabled": True, "start_yaw": 65.0, "full_yaw": 125.0, "max_x": 18.0, "invert": False},
     "filter": {"min_cutoff": 0.75, "beta": 0.025, "d_cutoff": 1.0, "output_lerp": 0.18},
     "axes": {
@@ -317,6 +320,114 @@ def parse_key(name: str) -> keyboard.Key | keyboard.KeyCode | None:
     return None
 
 
+def _parse_evdev_code(name: str, ecodes: object) -> int | None:
+    clean = name.strip().lower().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "scroll_lock": "KEY_SCROLLLOCK",
+        "pause": "KEY_PAUSE",
+        "esc": "KEY_ESC",
+        "escape": "KEY_ESC",
+        "space": "KEY_SPACE",
+        "enter": "KEY_ENTER",
+        "tab": "KEY_TAB",
+        "home": "KEY_HOME",
+        "end": "KEY_END",
+        "insert": "KEY_INSERT",
+        "delete": "KEY_DELETE",
+        "page_up": "KEY_PAGEUP",
+        "page_down": "KEY_PAGEDOWN",
+    }
+    key_name = aliases.get(clean, f"KEY_{clean.upper()}")
+    code = getattr(ecodes, key_name, None)
+    return int(code) if isinstance(code, int) else None
+
+
+class EvdevHotkeyListener:
+    """Optional Linux evdev global hotkey listener that works in native Wayland apps."""
+
+    def __init__(self, key_map: dict[int, str], on_action) -> None:
+        self._key_map = key_map
+        self._on_action = on_action
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._devices: list = []
+
+    @classmethod
+    def try_create(cls, recenter_name: str, pause_name: str, on_action) -> EvdevHotkeyListener | None:
+        if sys.platform != "linux":
+            return None
+        try:
+            import evdev  # type: ignore[import-not-found]
+            from evdev import ecodes  # type: ignore[import-not-found]
+        except Exception:
+            return None
+
+        key_map: dict[int, str] = {}
+        rc = _parse_evdev_code(recenter_name, ecodes)
+        if rc is not None:
+            key_map[rc] = "recenter"
+        pc = _parse_evdev_code(pause_name, ecodes)
+        if pc is not None:
+            key_map[pc] = "pause"
+        if not key_map:
+            return None
+
+        devices = []
+        try:
+            for dev_path in evdev.list_devices():
+                try:
+                    dev = evdev.InputDevice(dev_path)
+                    caps = dev.capabilities().get(ecodes.EV_KEY, [])
+                    if any(code in caps for code in key_map):
+                        devices.append(dev)
+                    else:
+                        dev.close()
+                except Exception:
+                    continue
+        except Exception:
+            return None
+
+        if not devices:
+            return None
+
+        inst = cls(key_map, on_action)
+        inst._devices = devices
+        return inst
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        from evdev import ecodes  # type: ignore[import-not-found]
+
+        while not self._stop_event.is_set() and self._devices:
+            try:
+                rlist, _, _ = select.select(self._devices, [], [], 0.25)
+            except Exception:
+                break
+            for dev in rlist:
+                try:
+                    for ev in dev.read():
+                        if ev.type == ecodes.EV_KEY and ev.value == 1:
+                            action = self._key_map.get(ev.code)
+                            if action:
+                                self._on_action(action)
+                except OSError:
+                    continue
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        for dev in self._devices:
+            try:
+                dev.close()
+            except Exception:
+                pass
+        self._devices.clear()
+
+
 def list_sources() -> dict[str, str | int]:
     sources: dict[str, str | int] = {}
     if IS_WINDOWS and SCRCPY_EXE.exists():
@@ -488,10 +599,37 @@ class GenesisHeadTrackerApp(ctk.CTk):
             for k in self.axis_names
         }
         self.output_lerp = max(0.03, min(1.0, float(flt.get("output_lerp", 0.18))))
-        self.recenter_key = parse_key(str(self.cfg.get("recenter_key", "f7")))
-        self.pause_key = parse_key(str(self.cfg.get("pause_key", "scroll_lock")))
-        self.listener = keyboard.Listener(on_press=self._on_global_key)
-        self.listener.start()
+        recenter_name = str(self.cfg.get("recenter_key", "f7"))
+        pause_name = str(self.cfg.get("pause_key", "scroll_lock"))
+        self.recenter_key = parse_key(recenter_name)
+        self.pause_key = parse_key(pause_name)
+
+        backend = str(self.cfg.get("hotkey_backend", "auto")).strip().lower()
+        prefer_evdev = (
+            sys.platform == "linux"
+            and (
+                backend == "evdev"
+                or (backend == "auto" and bool(os.environ.get("WAYLAND_DISPLAY")))
+            )
+        )
+        evdev_listener = (
+            EvdevHotkeyListener.try_create(recenter_name, pause_name, self._on_evdev_action)
+            if prefer_evdev
+            else None
+        )
+        if evdev_listener is not None:
+            self.listener = evdev_listener
+            self.listener.start()
+        else:
+            self.listener = keyboard.Listener(on_press=self._on_global_key)
+            self.listener.start()
+
+    def _on_evdev_action(self, action: str) -> None:
+        with self.lock:
+            if action == "recenter":
+                self.recenter_requested = True
+            elif action == "pause":
+                self.paused = not self.paused
 
     def _on_global_key(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         with self.lock:
